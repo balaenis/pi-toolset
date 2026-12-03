@@ -1,17 +1,21 @@
 # pi-toolset
 
-A monorepo of [Pi](https://github.com/earendil-works/pi) extension packages. Each package under `packages/` is independently versioned and released.
+A monorepo of [Pi](https://github.com/earendil-works/pi) extension packages. `pi-remote` is independently versioned and released; the other packages are deprecated.
 
 ## Packages
 
-| Package                            | Description                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------ |
-| [`pi-lsp`](packages/pi-lsp/)       | LSP support for Pi (language-server lifecycle, diagnostics, tools, statusline) |
-| [`pi-format`](packages/pi-format/) | Format files via tool, `/format` command, and automatic post-write/edit hook   |
-| [`pi-agents`](packages/pi-agents/) | Delegate tasks to specialized subagents with isolated context windows          |
-| [`pi-remote`](packages/pi-remote/) | Run file/bash tools on a remote machine via SSH (`--ssh user@host`)            |
+| Package                            | Status     | Description                                                                    |
+| ---------------------------------- | ---------- | ------------------------------------------------------------------------------ |
+| [`pi-remote`](packages/pi-remote/) | Released   | Run file/bash tools on a remote machine via SSH (`--ssh user@host`)            |
+| [`pi-lsp`](packages/pi-lsp/)       | Deprecated | LSP support for Pi (language-server lifecycle, diagnostics, tools, statusline) |
+| [`pi-format`](packages/pi-format/) | Deprecated | Format files via tool, `/format` command, and automatic post-write/edit hook   |
+| [`pi-agents`](packages/pi-agents/) | Deprecated | Delegate tasks to specialized subagents with isolated context windows          |
 
-The packages target the npm names `@balaenis/pi-lsp`, `@balaenis/pi-format`, `@balaenis/pi-agents`, and `@balaenis/pi-remote`. Until they are published, load them from a local build with `pi -e` (see each package's README).
+### Deprecated packages
+
+`pi-lsp`, `pi-format`, and `pi-agents` are deprecated: they are no longer maintained, no longer versioned by release-please, and cannot be published (their `package.json` files set `"private": true`). The source stays in the repository and can still be loaded locally with `pi -e ./packages/<name>/dist/index.js`, but it receives no fixes and is not guaranteed to keep working with new Pi releases.
+
+`pi-remote` is the released package; it targets the npm name `@balaenis/pi-remote`. Until a new version is published, load it from a local build with `pi -e` (see its README).
 
 See each package's `README.md` and `docs/` for usage and configuration.
 
@@ -51,7 +55,7 @@ mise run check                                 # hk check (eslint + prettier, re
 
 ## Releasing
 
-Releases are automated via release-please manifest mode + NPM Trusted Publishing. Each package has independent `latest` (stable) and `next` (prerelease) channels. See [RELEASE.md](RELEASE.md) for the full process, including first-release setup per package.
+Releases are automated via release-please manifest mode + NPM Trusted Publishing. Only `pi-remote` is listed in `release-please-config.json`, so it is the only package with `latest` (stable) and `next` (prerelease) channels. See [RELEASE.md](RELEASE.md) for the full process, including first-release setup per package.
 
 ## Contributing
 

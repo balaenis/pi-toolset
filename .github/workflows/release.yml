@@ -54,17 +54,17 @@ jobs:
               core.info(`dispatched latest: ${path}`);
             }
 
-      - name: Dispatch next snapshots (all workspace packages)
+      - name: Dispatch next snapshots (release-please packages)
         if: needs.process.outputs.prs_created == 'true'
         uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
-            const dirs = fs
-              .readdirSync('packages', { withFileTypes: true })
-              .filter((d) => d.isDirectory() && fs.existsSync(`packages/${d.name}/package.json`))
-              .map((d) => `packages/${d.name}`);
-            for (const path of dirs) {
+            // Release-please packages only; packages absent from the config are
+            // not versioned or published.
+            const config = JSON.parse(fs.readFileSync('release-please-config.json', 'utf8'));
+            const paths = Object.keys(config.packages || {});
+            for (const path of paths) {
               await github.rest.actions.createWorkflowDispatch({
                 owner: context.repo.owner,
                 repo: context.repo.repo,

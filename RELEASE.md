@@ -1,6 +1,8 @@
 # Release Process
 
-This is a monorepo (`pi-toolset`) of independently versioned Pi extension packages. Each package under `packages/` is released on its own version, changelog, git tag, and npm publish cadence using [release-please](https://github.com/googleapis/release-please) **manifest mode** + [Npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers) (OIDC).
+This is a monorepo (`pi-toolset`) of independently versioned Pi extension packages. Each package listed in `release-please-config.json` is released on its own version, changelog, git tag, and npm publish cadence using [release-please](https://github.com/googleapis/release-please) **manifest mode** + [Npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers) (OIDC).
+
+`pi-remote` is currently the only released package. `pi-lsp`, `pi-format`, and `pi-agents` are deprecated and removed from the release flow (see [Deprecated Packages](#deprecated-packages)).
 
 There are two release channels per package:
 
@@ -17,7 +19,7 @@ release-please-config.json        # manifest-mode config: one entry per package
 packages/<name>/package.json      # each package owns its version
 ```
 
-Only list packages that exist in `release-please-config.json` (release-please errors on a configured path with no `package.json`).
+Only list packages that exist in `release-please-config.json` (release-please errors on a configured path with no `package.json`). A package directory that is absent from the config is not versioned, not tagged, and not published by any workflow: `release.yml` dispatches `next` snapshots from the config, not from a directory scan.
 
 ## Conventional Commits
 
@@ -51,9 +53,9 @@ Why:
 
 | Package path         | npm package           | Bootstrap tag      |
 | -------------------- | --------------------- | ------------------ |
-| `packages/pi-lsp`    | `@balaenis/pi-lsp`    | `pi-lsp-v0.0.1`    |
-| `packages/pi-format` | `@balaenis/pi-format` | `pi-format-v0.0.1` |
-| `packages/pi-agents` | `@balaenis/pi-agents` | `pi-agents-v0.0.1` |
+| `packages/pi-remote` | `@balaenis/pi-remote` | `pi-remote-v0.0.1` |
+
+Packages removed from the release flow keep their historical tags; do not reuse a bootstrap tag for a new package.
 
 ### Prerequisites
 
@@ -144,7 +146,7 @@ Repeat the procedure for each package, substituting the package path, npm name, 
 
 1. Push commits to `main`.
 2. release-please (`release.yml`) analyzes commits per package and opens/updates a single consolidated release PR with version bumps, `CHANGELOG.md` updates, and `package.json`/`src/version.ts` bumps for each changed package.
-   - Opening/updating the release PR dispatches a `next` publish for every workspace package (packages with no new commits since their last component tag self-skip).
+   - Opening/updating the release PR dispatches a `next` publish for every package in `release-please-config.json` (packages with no new commits since their last component tag self-skip).
 3. Review and merge the release PR.
    - Merging dispatches a `latest` publish for each path that had a release created (`paths_released`).
 
@@ -198,6 +200,16 @@ Supported file types: generic, JSON (JSONPath), YAML (JSONPath), XML (XPath), TO
 
 - `// x-release-please-version` — full semver
 - `// x-release-please-major` / `x-release-please-minor` / `x-release-please-patch` — individual numbers
+
+## Deprecated Packages
+
+`pi-lsp`, `pi-format`, and `pi-agents` are deprecated and no longer released. Their removal from the release flow consists of:
+
+- Removed from `packages` in `release-please-config.json` and from `.release-please-manifest.json`.
+- `"private": true` in their `package.json`, so `npm publish` fails even if `publish.yml` is dispatched manually.
+- Source, `CHANGELOG.md`, and component tags kept in the repository for history.
+
+None of the three were ever published to npm, so there is no npm deprecation notice on them. To restore one, re-add its config and manifest entries, drop `"private": true`, and continue from its last component tag.
 
 ## Do Not
 
