@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/balaenis/pi-toolset/compare/pi-remote-v0.4.0...pi-remote-v0.5.0) (2026-12-04)
+
+
+### Features
+
+* **pi-remote:** add isolated remote tools and Windows SSH support ([758ec95](https://github.com/balaenis/pi-toolset/commit/758ec95da6e60b6d3aae0846baa0c577975c56f9))
+
 ## [0.4.0](https://github.com/balaenis/pi-toolset/compare/pi-remote-v0.3.0...pi-remote-v0.4.0) (2026-11-02)
 
 
