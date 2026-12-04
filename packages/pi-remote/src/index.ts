@@ -15,13 +15,13 @@ import type {
 } from '@earendil-works/pi-coding-agent';
 import {
   type BashOperations,
-  createBashTool,
-  createEditTool,
-  createFindTool,
-  createGrepTool,
-  createLsTool,
-  createReadTool,
-  createWriteTool,
+  createBashToolDefinition,
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
   DEFAULT_MAX_BYTES,
   type EditOperations,
   type FindOperations,
@@ -43,6 +43,7 @@ import {
 
 interface RemoteOperationContext {
   connection: SshConnection;
+  // Read at call time so a /ssh:cwd switch reaches already-registered tool definitions.
   remoteCwd: string;
   localCwd: string;
 }
@@ -54,6 +55,10 @@ const REMOTE_LIST_CAP = 100;
 const REMOTE_DIR_LIST_CAP = 100;
 // Final /ssh:cwd completion/picker candidate cap: `..` plus at most 99 descendants.
 const CWD_CANDIDATE_CAP = 100;
+
+const REMOTE_TOOL_PREFIX = 'remote-';
+const LOCAL_TOOL_NAMES = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'];
+const REMOTE_TOOL_NAMES = LOCAL_TOOL_NAMES.map((name) => `${REMOTE_TOOL_PREFIX}${name}`);
 
 const MATCH_NONE = 0;
 const MATCH_ORDERED_SUBSEQUENCE = 1;
@@ -320,12 +325,51 @@ async function switchRemoteCwd(
   ctx.ui.notify(`Remote working directory: ${cwd}`, 'info');
 }
 
-function createRemoteReadOps({
-  connection,
-  remoteCwd,
-  localCwd,
-}: RemoteOperationContext): ReadOperations {
-  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, remoteCwd);
+// Remote tools keep the built-in schema and renderers but get their own name and prompt entry.
+type RemoteToolLike = {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+};
+
+function asRemoteTool<T extends RemoteToolLike>(definition: T, remote: string): T {
+  const name = `${REMOTE_TOOL_PREFIX}${definition.name}`;
+  return {
+    ...definition,
+    name,
+    label: name,
+    description: `Remote (SSH ${remote}): ${definition.description}`,
+    promptSnippet: `SSH ${remote}: ${definition.promptSnippet ?? definition.name}`,
+    promptGuidelines: [
+      `Use ${name} for files and commands on the SSH host ${remote}; the local ${definition.name} tool acts on this machine.`,
+    ],
+  };
+}
+
+// Pi cannot unregister a tool; a hidden re-registration withdraws it from the model.
+function withHiddenExposure<T extends { name: string }>(definition: T): T & { exposure: 'hidden' } {
+  return { ...definition, exposure: 'hidden' };
+}
+
+type RemoteToolDefinition = RemoteToolLike & { execute: (...args: never[]) => unknown };
+
+// The tool captures its operations when it is built; rebuild them for every call so a
+// /ssh:cwd switch cannot mix remote directories inside one execution.
+function remoteTool<TDefinition extends RemoteToolDefinition>(
+  remote: string,
+  createDefinition: () => TDefinition
+): TDefinition {
+  return {
+    ...asRemoteTool(createDefinition(), remote),
+    execute: (...args: Parameters<TDefinition['execute']>) => createDefinition().execute(...args),
+  };
+}
+
+function createRemoteReadOps(ssh: RemoteOperationContext): ReadOperations {
+  const { connection, localCwd } = ssh;
+  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, ssh.remoteCwd);
   return {
     readFile: (p) => sshExec(connection, `cat -- ${quoteBashArg(toRemote(p))}`),
     access: (p) => sshExec(connection, `test -r ${quoteBashArg(toRemote(p))}`).then(() => {}),
@@ -341,12 +385,9 @@ function createRemoteReadOps({
   };
 }
 
-function createRemoteWriteOps({
-  connection,
-  remoteCwd,
-  localCwd,
-}: RemoteOperationContext): WriteOperations {
-  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, remoteCwd);
+function createRemoteWriteOps(ssh: RemoteOperationContext): WriteOperations {
+  const { connection, localCwd } = ssh;
+  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, ssh.remoteCwd);
   return {
     writeFile: async (p, content) => {
       const b64 = Buffer.from(content).toString('base64');
@@ -366,12 +407,9 @@ function createRemoteEditOps(ctx: RemoteOperationContext): EditOperations {
   return { readFile: r.readFile, access: r.access, writeFile: w.writeFile };
 }
 
-function createRemoteBashOps({
-  connection,
-  remoteCwd,
-  localCwd,
-}: RemoteOperationContext): BashOperations {
-  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, remoteCwd);
+function createRemoteBashOps(ssh: RemoteOperationContext): BashOperations {
+  const { connection, localCwd } = ssh;
+  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, ssh.remoteCwd);
   return {
     exec: (command, cwd, { onData, signal, timeout }) =>
       new Promise((resolve, reject) => {
@@ -404,13 +442,14 @@ function createRemoteBashOps({
 }
 
 // The built-in grep tool spawns rg locally, so SSH mode needs its own implementation that runs rg on the remote.
-function createRemoteGrepExec({ connection, remoteCwd, localCwd }: RemoteOperationContext) {
+function createRemoteGrepExec(ssh: RemoteOperationContext) {
+  const { connection, localCwd } = ssh;
   return async (
     params: GrepToolInput,
     signal: AbortSignal | undefined
   ): Promise<AgentToolResult<GrepToolDetails>> => {
     if (signal?.aborted) throw new Error('Operation aborted');
-    const searchPath = resolveRemotePath(params.path || '.', localCwd, remoteCwd);
+    const searchPath = resolveRemotePath(params.path || '.', localCwd, ssh.remoteCwd);
     const contextValue = params.context && params.context > 0 ? params.context : 0;
     const effectiveLimit = Math.max(1, params.limit ?? GREP_DEFAULT_LIMIT);
 
@@ -510,12 +549,9 @@ function createRemoteGrepExec({ connection, remoteCwd, localCwd }: RemoteOperati
   };
 }
 
-function createRemoteLsOps({
-  connection,
-  remoteCwd,
-  localCwd,
-}: RemoteOperationContext): LsOperations {
-  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, remoteCwd);
+function createRemoteLsOps(ssh: RemoteOperationContext): LsOperations {
+  const { connection, localCwd } = ssh;
+  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, ssh.remoteCwd);
   return {
     exists: (p) =>
       sshExec(connection, `test -e ${quoteBashArg(toRemote(p))}`).then(
@@ -599,12 +635,9 @@ function createSshRemoteFileLister(connection: SshConnection): ListRemoteFiles {
   };
 }
 
-function createRemoteFindOps({
-  connection,
-  remoteCwd,
-  localCwd,
-}: RemoteOperationContext): FindOperations {
-  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, remoteCwd);
+function createRemoteFindOps(ssh: RemoteOperationContext): FindOperations {
+  const { connection, localCwd } = ssh;
+  const toRemote = (p: string) => mapLocalPathToRemote(p, localCwd, ssh.remoteCwd);
   return {
     exists: (p) =>
       sshExec(connection, `test -e ${quoteBashArg(toRemote(p))}`).then(
@@ -709,93 +742,96 @@ export function registerPiRemote(pi: ExtensionAPI, dependencies: PiRemoteDepende
   });
 
   const localCwd = process.cwd();
-  const localRead = createReadTool(localCwd);
-  const localWrite = createWriteTool(localCwd);
-  const localEdit = createEditTool(localCwd);
-  const localBash = createBashTool(localCwd);
-  const localGrep = createGrepTool(localCwd);
-  const localFind = createFindTool(localCwd);
-  const localLs = createLsTool(localCwd);
 
   // Resolved lazily on session_start (CLI flags not available during factory)
   let resolvedSsh: RemoteOperationContext | null = null;
   let sshFailure: string | null = null;
+  let hideRemoteTools: (() => void) | null = null;
 
-  // Throws when --ssh was given but the remote could not be reached, so tools
+  // Throws when --ssh was given but the remote could not be reached, so `!` commands
   // never silently fall back to local execution in that case.
   const getSsh = () => {
     if (sshFailure) throw new Error(`SSH mode unavailable: ${sshFailure}`);
     return resolvedSsh;
   };
 
-  // Registers the SSH-backed tools. Only called after the remote has been reached,
-  // so the ssh context is guaranteed non-null and no local fallback is needed.
-  const registerSshTools = (ssh: RemoteOperationContext) => {
-    pi.registerTool({
-      ...localRead,
-      async execute(id, params, signal, onUpdate) {
-        return createReadTool(localCwd, {
-          operations: createRemoteReadOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
+  // Registers the SSH-backed tools under their own remote-* names. The local tools are
+  // never replaced, so both sets stay available and the prompt tells the model which is which.
+  const registerRemoteTools = (ssh: RemoteOperationContext) => {
+    const remote = ssh.connection.remote;
+    const hiders: (() => void)[] = [];
+    // One snapshot per execution: a /ssh:cwd switch applies to the next call, not mid-call.
+    const current = (): RemoteOperationContext => ({
+      connection: ssh.connection,
+      remoteCwd: ssh.remoteCwd,
+      localCwd,
     });
 
-    pi.registerTool({
-      ...localWrite,
-      async execute(id, params, signal, onUpdate) {
-        return createWriteTool(localCwd, {
-          operations: createRemoteWriteOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
-    });
+    const read = remoteTool(remote, () =>
+      createReadToolDefinition(localCwd, { operations: createRemoteReadOps(current()) })
+    );
+    pi.registerTool(read);
+    hiders.push(() => pi.registerTool(withHiddenExposure(read)));
 
-    pi.registerTool({
-      ...localEdit,
-      async execute(id, params, signal, onUpdate) {
-        return createEditTool(localCwd, {
-          operations: createRemoteEditOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
-    });
+    const write = remoteTool(remote, () =>
+      createWriteToolDefinition(localCwd, { operations: createRemoteWriteOps(current()) })
+    );
+    pi.registerTool(write);
+    hiders.push(() => pi.registerTool(withHiddenExposure(write)));
 
-    pi.registerTool({
-      ...localBash,
-      async execute(id, params, signal, onUpdate) {
-        return createBashTool(localCwd, {
-          operations: createRemoteBashOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
-    });
+    const edit = remoteTool(remote, () =>
+      createEditToolDefinition(localCwd, { operations: createRemoteEditOps(current()) })
+    );
+    pi.registerTool(edit);
+    hiders.push(() => pi.registerTool(withHiddenExposure(edit)));
 
-    pi.registerTool({
-      ...localGrep,
-      async execute(_id, params, signal, _onUpdate) {
-        return createRemoteGrepExec(ssh)(params, signal);
-      },
-    });
+    const bash = remoteTool(remote, () =>
+      createBashToolDefinition(localCwd, { operations: createRemoteBashOps(current()) })
+    );
+    pi.registerTool(bash);
+    hiders.push(() => pi.registerTool(withHiddenExposure(bash)));
 
-    pi.registerTool({
-      ...localFind,
-      async execute(id, params, signal, onUpdate) {
-        return createFindTool(localCwd, {
-          operations: createRemoteFindOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
-    });
+    const createGrep = () => {
+      const exec = createRemoteGrepExec(current());
+      return {
+        ...createGrepToolDefinition(localCwd),
+        execute: (_id: string, params: GrepToolInput, signal: AbortSignal | undefined) =>
+          exec(params, signal),
+      };
+    };
+    const grep = remoteTool(remote, createGrep);
+    pi.registerTool(grep);
+    hiders.push(() => pi.registerTool(withHiddenExposure(grep)));
 
-    pi.registerTool({
-      ...localLs,
-      async execute(id, params, signal, onUpdate) {
-        return createLsTool(localCwd, {
-          operations: createRemoteLsOps(ssh),
-        }).execute(id, params, signal, onUpdate);
-      },
-    });
+    const find = remoteTool(remote, () =>
+      createFindToolDefinition(localCwd, { operations: createRemoteFindOps(current()) })
+    );
+    pi.registerTool(find);
+    hiders.push(() => pi.registerTool(withHiddenExposure(find)));
+
+    const ls = remoteTool(remote, () =>
+      createLsToolDefinition(localCwd, { operations: createRemoteLsOps(current()) })
+    );
+    pi.registerTool(ls);
+    hiders.push(() => pi.registerTool(withHiddenExposure(ls)));
+
+    hideRemoteTools = () => {
+      for (const hide of hiders) hide();
+    };
+  };
+
+  // Deactivate first so no call can reach a closing connection, then withdraw the
+  // definitions: Pi cannot unregister a tool, so it is re-registered as hidden.
+  const withdrawRemoteTools = () => {
+    if (!hideRemoteTools) return;
+    const remoteNames = new Set(REMOTE_TOOL_NAMES);
+    pi.setActiveTools(pi.getActiveTools().filter((name) => !remoteNames.has(name)));
+    hideRemoteTools();
   };
 
   let autocompleteRegistered = false;
 
-  // Connects to a remote, wires the SSH-backed tools, and updates UI. Reused by
+  // Connects to a remote, registers the remote-* tools, and updates UI. Reused by
   // session_start (--ssh flag) and the /ssh command. On failure it keeps any working
   // previous connection instead of leaving the session half-configured.
   const connectSsh = async (
@@ -812,7 +848,7 @@ export function registerPiRemote(pi: ExtensionAPI, dependencies: PiRemoteDepende
       const sshContext: RemoteOperationContext = { connection, remoteCwd, localCwd };
       resolvedSsh = sshContext;
       sshFailure = null;
-      registerSshTools(sshContext);
+      registerRemoteTools(sshContext);
       if (!autocompleteRegistered) {
         ui.addAutocompleteProvider(
           createRemoteAtAutocompleteFactory({
@@ -866,6 +902,7 @@ export function registerPiRemote(pi: ExtensionAPI, dependencies: PiRemoteDepende
     const connection = resolvedSsh?.connection;
     resolvedSsh = null;
     sshFailure = null;
+    withdrawRemoteTools();
     if (connection) {
       await connection.close();
     }
@@ -878,15 +915,16 @@ export function registerPiRemote(pi: ExtensionAPI, dependencies: PiRemoteDepende
     return { operations: createRemoteBashOps(ssh) };
   });
 
-  // Replace local cwd with remote cwd in system prompt
+  // Rewrite the prompt context: the model must know which tool set owns the remote host.
   pi.on('before_agent_start', async (event) => {
-    // Non-throwing accessor: on failure keep the local prompt (tools will error loudly).
+    // Non-throwing accessor: on failure keep the local prompt (local tools stay active).
     const ssh = !sshFailure ? resolvedSsh : null;
     if (ssh) {
       const append = `
 [SSH Mode]
 Connected to a remote host \`${ssh.connection.remote}\` over SSH.
-Unless noted otherwise, file paths and commands refer to the remote host.
+Remote tools (use these for the remote host): ${REMOTE_TOOL_NAMES.join(', ')}.
+Local tools (${LOCAL_TOOL_NAMES.join(', ')}) act on the local machine only.
 Remote working directory: \`${ssh.remoteCwd}\`
 `;
       return { systemPrompt: `${event.systemPrompt}\n\n${append}` };
@@ -896,7 +934,7 @@ Remote working directory: \`${ssh.remoteCwd}\`
   // Interactive connect: no args → pick from ~/.ssh/config; otherwise parse a manual target.
   pi.registerCommand('ssh', {
     description:
-      'Connect to a remote via SSH. No args: pick from ~/.ssh/config. Or /ssh user@host [:/path] [-p PORT]',
+      'Connect via SSH and enable the remote-* tools. No args: pick from ~/.ssh/config. Or /ssh user@host [:/path] [-p PORT]',
     getArgumentCompletions: (prefix: string) => {
       const items = readSshConfigHosts().map((host) => ({ value: host, label: host }));
       const filtered = items.filter((i) => i.value.startsWith(prefix));
@@ -925,8 +963,29 @@ Remote working directory: \`${ssh.remoteCwd}\`
     },
   });
 
+  // Leave remote mode: hide and deactivate the remote-* tools, then close the connection.
+  // The local tools were never touched, so nothing has to be restored.
+  pi.registerCommand('ssh:off', {
+    description: 'Disconnect and deactivate the remote-* tools; local tools stay unchanged',
+    handler: async (_args, ctx) => {
+      const connection = resolvedSsh?.connection;
+      if (!connection && !sshFailure) {
+        ctx.ui.notify('SSH mode is not active.', 'warning');
+        return;
+      }
+      resolvedSsh = null;
+      sshFailure = null;
+      withdrawRemoteTools();
+      ctx.ui.setStatus('ssh', undefined);
+      if (connection) {
+        await connection.close();
+      }
+      ctx.ui.notify('SSH mode off: remote-* tools deactivated; local tools unchanged.', 'info');
+    },
+  });
+
   pi.registerCommand('ssh:cwd', {
-    description: 'Change the remote working directory for SSH-backed tools',
+    description: 'Change the remote working directory used by the remote-* tools',
     getArgumentCompletions: (prefix: string) => {
       const ssh = resolvedSsh;
       if (!ssh) return null;

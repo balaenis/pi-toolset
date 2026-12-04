@@ -38,6 +38,7 @@ export interface SshRuntimeDependencies {
   getUid?: () => number | undefined;
   temporaryDirectory?: string;
   spawnProcess?: typeof spawn;
+  platform?: NodeJS.Platform;
 }
 
 function readProcessUid(): number | undefined {
@@ -103,8 +104,9 @@ export async function createSshControlPath(
 
 export class SshConnection {
   readonly remote: string;
-  readonly controlPath: string;
-  private readonly directory: string;
+  // Null when the local ssh client cannot multiplex; every command then gets its own transport.
+  readonly controlPath: string | null;
+  private readonly directory: string | null;
   private readonly spawnProcess: typeof spawn;
   private readonly port: number | undefined;
   private closed = false;
@@ -113,26 +115,32 @@ export class SshConnection {
 
   constructor(
     remote: string,
-    controlPath: SshControlPath,
+    controlPath: SshControlPath | null,
     spawnProcess: typeof spawn,
     port?: number
   ) {
     this.remote = remote;
-    this.controlPath = controlPath.socketPath;
-    this.directory = controlPath.directory;
+    this.controlPath = controlPath?.socketPath ?? null;
+    this.directory = controlPath?.directory ?? null;
     this.spawnProcess = spawnProcess;
     this.port = port;
   }
 
   spawn(command: string): SshChildProcess {
     if (this.closed) throw new Error('SSH connection is closed');
+    const muxOpts =
+      this.controlPath === null
+        ? []
+        : [
+            '-o',
+            'ControlMaster=auto',
+            '-o',
+            `ControlPersist=${CONTROL_PERSIST}`,
+            '-o',
+            `ControlPath=${this.controlPath}`,
+          ];
     const opts = [
-      '-o',
-      'ControlMaster=auto',
-      '-o',
-      `ControlPersist=${CONTROL_PERSIST}`,
-      '-o',
-      `ControlPath=${this.controlPath}`,
+      ...muxOpts,
       '-o',
       `ServerAliveInterval=${SERVER_ALIVE_INTERVAL}`,
       '-o',
@@ -172,15 +180,15 @@ export class SshConnection {
   }
 
   private async performClose(): Promise<void> {
+    const controlPath = this.controlPath;
     try {
-      if (this.spawnedAny) {
+      if (controlPath !== null && this.spawnedAny) {
         await new Promise<void>((resolve) => {
           let child: SshChildProcess;
           try {
-            child = this.spawnSsh(
-              ['-o', `ControlPath=${this.controlPath}`, '-O', 'exit', this.remote],
-              { stdio: 'ignore' }
-            );
+            child = this.spawnSsh(['-o', `ControlPath=${controlPath}`, '-O', 'exit', this.remote], {
+              stdio: 'ignore',
+            });
           } catch {
             resolve();
             return;
@@ -197,9 +205,18 @@ export class SshConnection {
       }
     } finally {
       // Best-effort: a failed local removal must not reject session shutdown.
-      await rm(this.directory, { recursive: true, force: true }).catch(() => {});
+      const directory = this.directory;
+      if (directory !== null) {
+        await rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
+}
+
+// Win32-OpenSSH accepts ControlPath but cannot pass descriptors over its emulated Unix
+// sockets, so a multiplexed client dies before connecting ("getsockname failed: Not a socket").
+function supportsMultiplexing(dependencies: SshRuntimeDependencies): boolean {
+  return (dependencies.platform ?? process.platform) !== 'win32';
 }
 
 export async function createSshConnection(
@@ -210,7 +227,9 @@ export async function createSshConnection(
   const spawnProcess = dependencies.spawnProcess ?? spawn;
   // Key the control path on remote+port so same-host/different-port targets get distinct sockets.
   const controlRemote = port !== undefined ? `${remote}#${port}` : remote;
-  const controlPath = await createSshControlPath(controlRemote, dependencies);
+  const controlPath = supportsMultiplexing(dependencies)
+    ? await createSshControlPath(controlRemote, dependencies)
+    : null;
   return new SshConnection(remote, controlPath, spawnProcess, port);
 }
 

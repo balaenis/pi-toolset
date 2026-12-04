@@ -41,14 +41,21 @@ async function freshRoot(): Promise<string> {
   return root;
 }
 
-function makeDeps(overrides: Record<string, unknown> = {}) {
+function makeDeps(overrides: Partial<SshRuntimeDependencies> = {}): SshRuntimeDependencies {
   return {
     env: {},
     processId: 4242,
     getUid: () => process.getuid?.(),
     temporaryDirectory: '',
+    // Multiplexing tests stay host-independent; the win32 path is opted into per test.
+    platform: 'linux',
     ...overrides,
   };
+}
+
+function controlDirectory(conn: { controlPath: string | null }): string {
+  if (conn.controlPath === null) throw new Error('expected a multiplexed connection');
+  return path.dirname(conn.controlPath);
 }
 
 afterEach(async () => {
@@ -284,7 +291,7 @@ describe('createSshConnection', () => {
     expect(cleanupCalls[0]!.stdio).toBe('ignore');
     expect(cleanupCalls[0]!.detached).toBeUndefined();
 
-    expect(existsSync(path.dirname(conn.controlPath))).toBe(false);
+    expect(existsSync(controlDirectory(conn))).toBe(false);
     expect(() => conn.spawn('x')).toThrow('SSH connection is closed');
   });
 
@@ -304,7 +311,7 @@ describe('createSshConnection', () => {
 
     await conn.close();
 
-    expect(existsSync(path.dirname(conn.controlPath))).toBe(false);
+    expect(existsSync(controlDirectory(conn))).toBe(false);
     await conn.close();
   });
 
@@ -326,7 +333,44 @@ describe('createSshConnection', () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.args).not.toContain('-O');
-    expect(existsSync(path.dirname(conn.controlPath))).toBe(false);
+    expect(existsSync(controlDirectory(conn))).toBe(false);
+  });
+
+  it('skips multiplexing on win32 and closes without a master exit', async () => {
+    const tempRoot = await freshRoot();
+    const { calls, children, spawnProcess } = makeSpawnRecorder();
+    const deps = makeDeps({ temporaryDirectory: tempRoot, spawnProcess, platform: 'win32' });
+
+    const conn = await createSshConnection('user@host', deps);
+    expect(conn.controlPath).toBeNull();
+    // Win32-OpenSSH fails before connecting when any Control* option is present.
+    expect(await readdir(tempRoot)).toEqual([]);
+
+    conn.spawn('echo hi');
+    children[0]!.emit('close', 0);
+
+    expect(calls).toHaveLength(1);
+    const expectedArgs = [
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ServerAliveCountMax=3',
+      '-o',
+      'ConnectTimeout=15',
+      '-o',
+      'ConnectionAttempts=2',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'StrictHostKeyChecking=accept-new',
+      'user@host',
+      'echo hi',
+    ];
+    expect(calls[0]!.args).toEqual(expectedArgs);
+
+    await conn.close();
+    expect(calls).toHaveLength(1);
+    expect(await readdir(tempRoot)).toEqual([]);
   });
 
   it('declares the injected spawn dependency as the exact Node spawn type', () => {

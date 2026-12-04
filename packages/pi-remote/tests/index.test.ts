@@ -97,11 +97,14 @@ class FakeSshConnection {
 
 function makePi(flags: Record<string, string | boolean> = {}) {
   const handlers: Record<string, ((...args: unknown[]) => unknown)[]> = {};
+  // Pi replaces a registration by name and activates direct tools on registration.
   const tools: unknown[] = [];
+  const activeTools: string[] = ['read', 'bash', 'edit', 'write'];
+  const hiddenTools = new Set<string>();
   const commands: unknown[] = [];
   const ui = {
     notifications: [] as { message: string; kind: string }[],
-    statuses: [] as { key: string; text: string }[],
+    statuses: [] as { key: string; text: string | undefined }[],
     providers: [] as unknown[],
     selectCalls: [] as { title: string; items: string[] }[],
     selectResult: undefined as string | undefined,
@@ -109,7 +112,7 @@ function makePi(flags: Record<string, string | boolean> = {}) {
     notify: (message: string, kind: string) => {
       ui.notifications.push({ message, kind });
     },
-    setStatus: (key: string, text: string) => {
+    setStatus: (key: string, text: string | undefined) => {
       ui.statuses.push({ key, text });
     },
     addAutocompleteProvider: (factory: unknown) => {
@@ -124,7 +127,26 @@ function makePi(flags: Record<string, string | boolean> = {}) {
     registerFlag: mock((_name: string, _options: unknown) => {}),
     getFlag: mock((name: string) => flags[name]),
     registerTool: mock((tool: unknown) => {
-      tools.push(tool);
+      const definition = tool as { name?: string; exposure?: string };
+      const name = definition.name ?? '';
+      const index = tools.findIndex((entry) => (entry as { name?: string }).name === name);
+      if (index === -1) tools.push(tool);
+      else tools[index] = tool;
+      if (definition.exposure === 'hidden') {
+        hiddenTools.add(name);
+        const activeIndex = activeTools.indexOf(name);
+        if (activeIndex !== -1) activeTools.splice(activeIndex, 1);
+        return;
+      }
+      hiddenTools.delete(name);
+      if (!activeTools.includes(name)) activeTools.push(name);
+    }),
+    getActiveTools: mock(() => [...activeTools]),
+    setActiveTools: mock((names: string[]) => {
+      activeTools.length = 0;
+      for (const name of names) {
+        if (!hiddenTools.has(name) && !activeTools.includes(name)) activeTools.push(name);
+      }
     }),
     registerCommand: mock((name: string, options: unknown) => {
       commands.push({ name, ...(options as object) });
@@ -168,7 +190,7 @@ function makeHarness(flag: string) {
 
 describe('registerPiRemote session lifecycle', () => {
   it('defers SSH setup to the session lifecycle', async () => {
-    const { handlers, ui, ctx, connections, createSshConnection } =
+    const { handlers, ui, ctx, connections, createSshConnection, tools } =
       makeHarness('user@host:/remote/path');
 
     expect(createSshConnection).not.toHaveBeenCalled();
@@ -211,8 +233,57 @@ describe('registerPiRemote session lifecycle', () => {
     await shutdownHandler({}, ctx);
     await shutdownHandler({}, ctx);
     expect(conn.closeCalls).toBe(1);
+    expect((tools as { exposure?: string }[]).every((tool) => tool.exposure === 'hidden')).toBe(
+      true
+    );
 
     expect(handlers.user_bash![0]!({}, ctx)).toBeUndefined();
+  });
+
+  it('registers remote-* tools without replacing the local tools', async () => {
+    const { handlers, ctx, tools, pi } = makeHarness('user@host:/remote/path');
+    await handlers.session_start![0]!({}, ctx);
+
+    const remoteToolNames = [
+      'remote-read',
+      'remote-write',
+      'remote-edit',
+      'remote-bash',
+      'remote-grep',
+      'remote-find',
+      'remote-ls',
+    ];
+    const registered = tools as {
+      name: string;
+      label: string;
+      description: string;
+      promptSnippet?: string;
+      promptGuidelines?: string[];
+      parameters: unknown;
+      execute: unknown;
+      exposure?: string;
+    }[];
+    expect(registered.map((tool) => tool.name).sort()).toEqual([...remoteToolNames].sort());
+    expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write', ...remoteToolNames]);
+
+    for (const tool of registered) {
+      expect(tool.label).toBe(tool.name);
+      expect(tool.description).toContain('user@host');
+      expect(tool.promptSnippet).toContain('user@host');
+      expect(tool.promptGuidelines?.[0]).toContain(tool.name);
+      expect(typeof tool.parameters).toBe('object');
+      expect(typeof tool.execute).toBe('function');
+      expect(tool.exposure).toBeUndefined();
+    }
+
+    const prompt = (await handlers.before_agent_start![0]!({ systemPrompt: 'base' }, ctx)) as {
+      systemPrompt: string;
+    };
+    for (const name of remoteToolNames) {
+      expect(prompt.systemPrompt).toContain(name);
+    }
+    expect(prompt.systemPrompt).toContain('/remote/path');
+    expect(prompt.systemPrompt).toContain('local');
   });
 
   it('exposes no remote operations while shutdown cleanup is pending', async () => {
@@ -257,11 +328,14 @@ describe('registerPiRemote session lifecycle', () => {
       await startHandler({}, ctx);
       shutdownHandler = handlers.session_shutdown![0]!;
 
-      // The real factory creates a private mode-0700 runtime dir before any SSH spawn.
+      // The real factory creates a private mode-0700 runtime dir before any SSH spawn on
+      // platforms that multiplex; native Windows ssh cannot, so it must stay empty.
       const entries = await readdir(runtimeRoot);
       const privateDirs = entries.filter((e) => e.startsWith('pi-r-'));
-      expect(privateDirs).toHaveLength(1);
-      if (process.platform !== 'win32') {
+      if (process.platform === 'win32') {
+        expect(privateDirs).toHaveLength(0);
+      } else {
+        expect(privateDirs).toHaveLength(1);
         expect((await stat(path.join(runtimeRoot, privateDirs[0]!))).mode & 0o777).toBe(0o700);
       }
 
@@ -533,7 +607,7 @@ describe('registerPiRemote /ssh:cwd command', () => {
     conn.children[2]!.emit('close', 0);
     await newBashPromise;
 
-    const bashTool = getTool('bash') as RegisteredBashTool;
+    const bashTool = getTool('remote-bash') as RegisteredBashTool;
     const toolPromise = bashTool.execute(
       'cwd-switch-tool',
       { command: 'echo tool' },
@@ -935,7 +1009,7 @@ describe('registerPiRemote /ssh:cwd command', () => {
     await switchPromise;
 
     // Registered bash tool: cd -- must receive the token cwd verbatim.
-    const bashTool = getTool('bash') as RegisteredBashTool;
+    const bashTool = getTool('remote-bash') as RegisteredBashTool;
     const bashPromise = bashTool.execute(
       'token-cwd-bash',
       { command: 'echo token-bash' },
@@ -950,7 +1024,7 @@ describe('registerPiRemote /ssh:cwd command', () => {
     await bashPromise;
 
     // Registered read tool: remote cwd and file suffix must each appear exactly once.
-    const readTool = getTool('read') as {
+    const readTool = getTool('remote-read') as {
       execute: (
         id: string,
         params: { path: string },
@@ -975,6 +1049,50 @@ describe('registerPiRemote /ssh:cwd command', () => {
     conn.children[4]!.emit('close', 0);
     await readPromise;
   });
+
+  it('keeps the cwd snapshot of a call that spans a remote cwd switch', async () => {
+    const { commands, ctx, connections, getTool, handlers } = makeHarness('user@host:/remote/a');
+    await handlers.session_start![0]!({}, ctx);
+    const conn = connections[0]!;
+    const command = getRegisteredCommand(commands, 'ssh:cwd');
+    const readTool = getTool('remote-read') as {
+      execute: (
+        id: string,
+        params: { path: string },
+        signal: unknown,
+        onUpdate: unknown
+      ) => Promise<unknown>;
+    };
+
+    const readPromise = readTool.execute(
+      'mid-flight-read',
+      { path: 'x.txt' },
+      undefined,
+      undefined
+    );
+    expect(await untilSpawn(conn, 0)).toBe("test -r '/remote/a/x.txt'");
+
+    const switchPromise = command.handler('b', ctx);
+    expect(await untilSpawn(conn, 1)).toContain('cd -- "$1" && cd -- "$target" && pwd');
+    conn.children[1]!.stdout.write('/remote/b\n');
+    conn.children[1]!.emit('close', 0);
+    await switchPromise;
+
+    conn.children[0]!.emit('close', 0);
+    expect(await untilSpawn(conn, 2)).toBe("file --mime-type -b '/remote/a/x.txt'");
+    conn.children[2]!.stdout.write('text/plain\n');
+    conn.children[2]!.emit('close', 0);
+    expect(await untilSpawn(conn, 3)).toBe("cat -- '/remote/a/x.txt'");
+    conn.children[3]!.stdout.write('content\n');
+    conn.children[3]!.emit('close', 0);
+    await readPromise;
+
+    // The next execution uses the new remote cwd.
+    const laterPromise = readTool.execute('later-read', { path: 'x.txt' }, undefined, undefined);
+    expect(await untilSpawn(conn, 4)).toBe("test -r '/remote/b/x.txt'");
+    conn.children[4]!.emit('close', 1);
+    await captureError(laterPromise);
+  });
 });
 
 describe('registerPiRemote hostile cwd quoting', () => {
@@ -991,7 +1109,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
     expect(userCmd).toBe(`cd -- ${QUOTED_HOSTILE_CWD} && echo user`);
     expect(userCmd).not.toContain(`cd "${HOSTILE_CWD}`);
 
-    const bashTool = getTool('bash') as RegisteredBashTool;
+    const bashTool = getTool('remote-bash') as RegisteredBashTool;
     const toolPromise = bashTool.execute(
       'hostile-bash-tool',
       { command: 'echo tool' },
@@ -1012,7 +1130,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
     const { ctx, connections, getTool, handlers } = makeHarness(`user@host:${HOSTILE_CWD}`);
     await handlers.session_start![0]!({}, ctx);
     const conn = connections[0]!;
-    const readTool = getTool('read') as {
+    const readTool = getTool('remote-read') as {
       execute: (
         id: string,
         params: { path: string },
@@ -1020,7 +1138,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
         onUpdate: unknown
       ) => Promise<unknown>;
     };
-    const writeTool = getTool('write') as {
+    const writeTool = getTool('remote-write') as {
       execute: (
         id: string,
         params: { path: string; content: string },
@@ -1084,7 +1202,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
     const { ctx, connections, getTool, handlers } = makeHarness(`user@host:${HOSTILE_CWD}`);
     await handlers.session_start![0]!({}, ctx);
     const conn = connections[0]!;
-    const grepTool = getTool('grep') as {
+    const grepTool = getTool('remote-grep') as {
       execute: (
         id: string,
         params: { pattern: string; path?: string; glob?: string },
@@ -1131,7 +1249,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
     const { ctx, connections, getTool, handlers } = makeHarness(`user@host:${HOSTILE_CWD}`);
     await handlers.session_start![0]!({}, ctx);
     const conn = connections[0]!;
-    const findTool = getTool('find') as {
+    const findTool = getTool('remote-find') as {
       execute: (
         id: string,
         params: { path: string; pattern: string },
@@ -1169,7 +1287,7 @@ describe('registerPiRemote hostile cwd quoting', () => {
     const { ctx, connections, getTool, handlers } = makeHarness(`user@host:${HOSTILE_CWD}`);
     await handlers.session_start![0]!({}, ctx);
     const conn = connections[0]!;
-    const lsTool = getTool('ls') as {
+    const lsTool = getTool('remote-ls') as {
       execute: (
         id: string,
         params: { path: string },
@@ -1329,8 +1447,79 @@ describe('registerPiRemote /ssh command', () => {
   });
 });
 
+describe('registerPiRemote /ssh:off command', () => {
+  const remoteToolNames = [
+    'remote-read',
+    'remote-write',
+    'remote-edit',
+    'remote-bash',
+    'remote-grep',
+    'remote-find',
+    'remote-ls',
+  ];
+
+  it('warns when SSH mode is not active', async () => {
+    const { commands, ctx, connections, pi, ui } = makeHarness('');
+    const command = getRegisteredCommand(commands, 'ssh:off');
+
+    await command.handler('', ctx);
+
+    expect(connections).toHaveLength(0);
+    expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write']);
+    expect(ui.notifications).toEqual([{ message: 'SSH mode is not active.', kind: 'warning' }]);
+  });
+
+  it('deactivates and hides remote tools before closing the connection', async () => {
+    const { commands, handlers, ctx, connections, tools, pi, ui } =
+      makeHarness('user@host:/remote/path');
+    await handlers.session_start![0]!({}, ctx);
+    const conn = connections[0]!;
+    const command = getRegisteredCommand(commands, 'ssh:off');
+
+    conn.deferClose();
+    const offPromise = command.handler('', ctx);
+    await Promise.resolve();
+    expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write']);
+    expect((tools as { exposure?: string }[]).every((tool) => tool.exposure === 'hidden')).toBe(
+      true
+    );
+    expect(conn.closeCalls).toBe(1);
+
+    conn.finishClose();
+    await offPromise;
+
+    expect(ui.statuses.at(-1)).toEqual({ key: 'ssh', text: undefined });
+    expect(ui.notifications.at(-1)).toEqual({
+      message: 'SSH mode off: remote-* tools deactivated; local tools unchanged.',
+      kind: 'info',
+    });
+    expect(handlers.user_bash![0]!({}, ctx)).toBeUndefined();
+  });
+
+  it('leaves the local tools untouched and switches back on with /ssh', async () => {
+    const { commands, ctx, connections, tools, pi } = makeHarness('');
+    const ssh = getRegisteredCommand(commands, 'ssh');
+    const off = getRegisteredCommand(commands, 'ssh:off');
+
+    await ssh.handler('user@a:/p1', ctx);
+    await off.handler('', ctx);
+    expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write']);
+    expect(connections[0]!.closeCalls).toBe(1);
+
+    await ssh.handler('user@b:/p2', ctx);
+    expect(connections).toHaveLength(2);
+    expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write', ...remoteToolNames]);
+    expect((tools as { exposure?: string }[]).every((tool) => tool.exposure === undefined)).toBe(
+      true
+    );
+    expect(
+      (tools as { description: string }[]).every((tool) => tool.description.includes('user@b'))
+    ).toBe(true);
+  });
+});
+
 async function assertFailedPathlessStartup(cleanupError?: Error) {
-  const { handlers, ui, tools, ctx, connections } = makeHarness('user@host');
+  const { handlers, ui, tools, pi, ctx, connections } = makeHarness('user@host');
   const startHandler = handlers.session_start![0]!;
   const startPromise = startHandler({}, ctx);
   await Promise.resolve();
@@ -1345,6 +1534,7 @@ async function assertFailedPathlessStartup(cleanupError?: Error) {
   expect(conn.spawnCalls.map((c) => c.command)).toEqual(['pwd']);
   expect(conn.closeCalls).toBe(1);
   expect(tools).toHaveLength(0);
+  expect(pi.getActiveTools()).toEqual(['read', 'bash', 'edit', 'write']);
   expect(ui.providers).toHaveLength(0);
   const status = ui.statuses.find((s) => s.key === 'ssh')!;
   expect(status.text).toContain('user@host');
@@ -1406,7 +1596,7 @@ async function assertMissingPathRule(scenario: MissingPathScenario): Promise<voi
 }
 
 type MissingPathScenario = {
-  toolName: 'ls' | 'find';
+  toolName: 'remote-ls' | 'remote-find';
   input: { path: string; pattern?: string };
   forbiddenFollowUpCommand: string;
   transportStderr: string;
@@ -1415,14 +1605,14 @@ type MissingPathScenario = {
 
 const missingPathScenarios: MissingPathScenario[] = [
   {
-    toolName: 'ls',
+    toolName: 'remote-ls',
     input: { path: 'lost' },
     forbiddenFollowUpCommand: 'ls -1A',
     transportStderr: 'Connection reset',
     expectedTransportError: 'SSH failed (255): Connection reset',
   },
   {
-    toolName: 'find',
+    toolName: 'remote-find',
     input: { pattern: '*.ts', path: 'lost' },
     forbiddenFollowUpCommand: 'rg --files',
     transportStderr: 'Broken pipe',
@@ -1437,11 +1627,11 @@ describe('registerPiRemote missing-path rule', () => {
     });
   }
 
-  it('ls propagates SSH process errors', async () => {
+  it('remote-ls propagates SSH process errors', async () => {
     const { handlers, ctx, connections, getTool } = makeHarness('user@host:/remote/path');
     await handlers.session_start![0]!({}, ctx);
     const conn = connections[0]!;
-    const lsTool = getTool('ls') as { execute: ToolExecute };
+    const lsTool = getTool('remote-ls') as { execute: ToolExecute };
 
     const processError = lsTool.execute(
       'ls-process-error',
